@@ -640,6 +640,8 @@ SCHEMAS: dict[str, dict] = {
     "work_read": {
         "name": "work_read",
         "description": ("Read a workstream: its status, its latest result and, if asked, its messages. "
+                        "A result past what the store keeps is cut, and says at its end how much was kept and "
+                        "where the rest is, with result_clipped. "
                         "With transcript=true it returns its latest messages. A workstream can read the bot's other workstreams this way, never change them. "
                         + LINK_RULE),
         "parameters": {"type": "object", "properties": {
@@ -2153,7 +2155,7 @@ def _no_such(ref: Any) -> dict:
     return {"ok": False, "error": "no_such_work", "note": NO_SUCH.format(ref=shown)}
 
 
-def _row(work: work_store.Work, *, result_chars: int = DIGEST_RESULT_CHARS) -> dict:
+def _row(work: work_store.Work, *, result_chars: int = DIGEST_RESULT_CHARS, keep_lines: bool = False) -> dict:
     row = {"ref": work.ref, "kind": work.kind, "title": work.title, "status": work.status,
            "updated": _ago(work.updated_at)}
     if work.closed_at:
@@ -2165,7 +2167,8 @@ def _row(work: work_store.Work, *, result_chars: int = DIGEST_RESULT_CHARS) -> d
             # The call that started it says it first, as the note holds it.
             row["result"] = "held: the call that started it tells the user first; you'll get it once the call ends (in two hours at most)"
         else:
-            row["result"] = _cut(work.last_result, result_chars)
+            row["result"] = (work_store.clip_report(work.last_result, result_chars, work.ref) if keep_lines
+                             else _cut(work.last_result, result_chars))
     if work.kind == "workstream" and work.status in _RUNNING_STATES:
         here = _home()
         waits = awaited_agents(here, work.ref) if here is not None else 0
@@ -2813,9 +2816,16 @@ def _notes_path(home: Path) -> Path:
     return work_store.path_for(home).parent / NOTES_FILE
 
 
+NOTES_KEEP = re.compile(r"^-\s*\[keep:([a-z0-9-]+)\]\s*", re.MULTILINE)
+
+
+def _kept_keys(text: str) -> set[str]:
+    return set(NOTES_KEEP.findall(text or ""))
+
+
 def _read_notes(home: Path) -> str:
     try:
-        return _notes_path(home).read_text(encoding="utf-8").strip()
+        return NOTES_KEEP.sub("- ", _notes_path(home).read_text(encoding="utf-8")).strip()
     except (OSError, ValueError):
         return ""
 
@@ -2846,6 +2856,12 @@ def _note(home: Path, args: dict) -> dict:
             return {"ok": False, "error": "unreadable",
                     "note": f"The notes file ({path}) can't be read as UTF-8 text, so it was left alone."}
         new = "" if how == "clear" else text if how == "replace" else (f"{old}\n- {text}" if old else f"- {text}")
+        dropped = sorted(_kept_keys(old) - _kept_keys(new))
+        if dropped:
+            return {"ok": False, "error": "keep", "keys": dropped,
+                    "note": f"These notes are marked [keep:...] because the plugin reads them: {', '.join(dropped)}. "
+                            "Keep those lines, with any wording you like inside them, or use how=add. "
+                            "Nothing was changed."}
         if len(new) > NOTES_CHARS:
             return {"ok": False, "error": "too_long", "chars": len(old),
                     "note": f"Your notes would pass {NOTES_CHARS} characters. Rewrite them shorter with "
@@ -4386,8 +4402,13 @@ def _worker_read(home: Path, me: work_store.Work, name: str, args: dict) -> dict
 
 
 def _read(home: Path, work: work_store.Work, transcript: bool) -> dict:
-    out = _row(work, result_chars=work_store.RESULT_CHARS)
+    out = _row(work, result_chars=work_store.RESULT_CHARS, keep_lines=True)
     out.update({"ok": True, "goal": work.goal})
+    note = work_store.clip_note_in(out.get("result") or "")
+    if note:
+        out["result_clipped"] = True
+        out["result_clipped_note"] = (f"{note} The rest is not in this answer: read it in the chat the note names, "
+                                      "and send the workstream a line if it is still missing.")
     steps = work_store.Store(home).steps(work.ref, limit=8)
     if steps:
         out["recent_steps"] = [{"tool": _shown_tool(step["tool"]), "summary": step["summary"],
@@ -4416,11 +4437,11 @@ def _read(home: Path, work: work_store.Work, transcript: bool) -> dict:
         if work.left_alone_at:
             out["leave_alone"] = True
     if transcript and work.session_id:
-        out["messages"] = _messages(home, work.session_id)
+        out["messages"] = _messages(home, work.session_id, work.ref)
     return out
 
 
-def _messages(home: Path, session_id: str) -> list[dict]:
+def _messages(home: Path, session_id: str, ref: str = "") -> list[dict]:
     try:
         db = hermes_store.open_store(home)
     except Exception:  # noqa: BLE001 — no session store here
@@ -4440,7 +4461,8 @@ def _messages(home: Path, session_id: str) -> list[dict]:
         role = row.get("role") if isinstance(row, dict) else None
         content = row.get("content") if isinstance(row, dict) else None
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            shown.append({"role": role, "text": _cut(content, READ_MESSAGE_CHARS)})
+            shown.append({"role": role, "text": work_store.clip_text(content, READ_MESSAGE_CHARS, "message",
+                                                                    ref or "the workstream")})
     return shown[-READ_MESSAGES:]
 
 
@@ -6860,7 +6882,7 @@ def _after_report(home: Path, work: work_store.Work, text: str) -> str:
     head = f"\n\n{AFTER_REPORT}"
     room = max(AFTER_REPORT_CHARS, work_store.RESULT_CHARS - len(work.last_result) - len(head))
     after = head + _cut_keeping_lines(text, room)
-    return _cut_keeping_lines(work.last_result, work_store.RESULT_CHARS - len(after)) + after
+    return work_store.clip_report(work.last_result, work_store.RESULT_CHARS - len(after), work.ref) + after
 
 
 def _settle(home: Path, store: work_store.Store, work: work_store.Work, text: str, *, failed: bool,
@@ -7939,7 +7961,8 @@ def _app_row(store: work_store.Store, work: work_store.Work, *, on: bool = True,
            "pinned": bool(work.pinned_at), "left_alone": bool(work.left_alone_at),
            # The model the bot named for it at its start (issue 2788); None: the Workstream Model's.
            "model": _app_model(work),
-           "result": _cut(work.last_result, APP_RESULT_CHARS) if work.status in _REPORTED else "",
+           "result": (work_store.clip_text(work.last_result, APP_RESULT_CHARS, "report", work.ref)
+                      if work.status in _REPORTED else ""),
            "error": work.error if work.status in ("failed", "interrupted", "stopped") else "",
            "checklist": [step for step in (work.progress or {}).get("steps") or [] if isinstance(step, dict)],
            "step": "", "uncertain": False, "actions": [], "manage": []}

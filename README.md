@@ -2120,7 +2120,7 @@ and every bot's own setting too:
   needs another bot says so in its report, and the coordinator asks for it
   (`message_agent` is refused in a workstream too).
   Closing an ask unanswered tells the bot that asked. An answer holds up to
-  2,000 characters and a longer one is refused whole (never cut), so the bot
+  8,000 characters and a longer one is refused whole (never cut), so the bot
   shortens it or gives the path of a file with the detail. An ask whose wake
   Hermes refuses fails on both sides, and the bot that asked is told why. An
   ask to a Bot Chat in the middle of a turn reaches it when that turn ends,
@@ -2187,7 +2187,9 @@ and every bot's own setting too:
   agent answers.
 - Every new workstream's brief carries the coordinator's notes (`work_note`,
   kept in `<profile>/conduit/work-notes.md`, labelled as data, never as your
-  go-ahead) and the message of yours the Bot Chat is answering, quoted as
+  go-ahead; a line marked `[keep:...]` is one the plugin reads, so a `replace`
+  or a `clear` that would drop it is refused with the key named, and the mark
+  itself never reaches a brief) and the message of yours the Bot Chat is answering, quoted as
   yours. A start from a work update quotes nothing, so an older message never
   passes for a go-ahead; a `work_send` quotes it the same way, so a yes you
   give in the Bot Chat reaches the workstream as yours. What counts as your go-ahead there follows the
@@ -2329,7 +2331,9 @@ and every bot's own setting too:
   are off, which takes no asks (it takes no step either).
 - A workstream writes its report for you, in its own chat, which you can open
   and answer. The Bot Chat's update carries a short line of it and the chat's
-  link (`work_read` gives the coordinator up to 2,000 characters of it).
+  link (`work_read` gives the coordinator up to 8,000 characters of it, and a
+  report past that ends with a note saying how much was kept and where the rest
+  is, which `result_clipped` repeats).
   When the workstream's turn showed cards in its chat (a map, a forecast),
   the update says so, and the coordinator shows the same cards in the Bot
   Chat with `conduit_show {"from_work": "W3"}`. When its report names two

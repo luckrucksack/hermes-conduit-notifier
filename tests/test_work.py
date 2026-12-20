@@ -858,7 +858,7 @@ def test_a_turn_a_background_notice_started_keeps_the_report_it_followed(on, her
 def test_a_notice_turn_keeps_a_full_report_and_its_own_words_and_says_nothing_new_when_empty(on, hermes, home):
     sid = "20261215_work_notice2"
     ref = on.add("workstream", title="Audit", status="running", session_id=sid).ref
-    report = "REPORT: " + "all checked. " * 200  # past RESULT_CHARS on its own
+    report = "REPORT: " + "all checked. " * 620  # past RESULT_CHARS on its own
     _turns_db(home, sid, [("user", "Audit the repos.", None), ("assistant", report, None)])
     _finish(sid, report)
     # Hermes' compaction row in the same gap starts no turn: still a notice turn.
@@ -927,10 +927,10 @@ def test_a_quiet_notice_turn_tells_the_bot_chat_the_report_stands(on, hermes, ho
 def test_a_long_report_and_a_long_notice_reply_share_the_stored_report(on, hermes, home):
     sid = "20261215_work_notice4"
     ref = on.add("workstream", title="Audit", status="running", session_id=sid).ref
-    report = ("REPORT: " + "checked a repo. " * 100).rstrip()
+    report = ("REPORT: " + "checked a repo. " * 500).rstrip()
     _turns_db(home, sid, [("user", "Audit.", None), ("assistant", report, None)])
     _finish(sid, report)
-    reply = ("The scan finished. " + "Found one thing. " * 60).rstrip()
+    reply = ("The scan finished. " + "Found one thing. " * 200).rstrip()
     _turns_db(home, sid, [("user", "[IMPORTANT: Background process proc_1 completed (exit code 0).]", None),
                           ("assistant", reply, None)])
     _finish(sid, reply)
@@ -938,6 +938,65 @@ def test_a_long_report_and_a_long_notice_reply_share_the_stored_report(on, herme
     report_part, _, reply_part = kept.partition("\n\n" + work.AFTER_REPORT)
     assert len(kept) <= store_mod.RESULT_CHARS and report_part.startswith("REPORT: checked a repo.")
     assert len(reply_part) == work.AFTER_REPORT_CHARS and reply_part.startswith("The scan finished.")
+
+
+def test_a_report_past_the_cap_says_how_much_it_kept_and_where_the_rest_is(on, hermes, home):
+    # Before this, a report past the cap ended on a bare ellipsis: it read as
+    # the whole report and was not.
+    sid = "20261220_work_clip"
+    ref = on.add("workstream", title="Audit the repos", status="running", session_id=sid).ref
+    report = ("REPORT: " + "checked a repo. " * 600).rstrip()
+    _turns_db(home, sid, [("user", "Audit the repos.", None), ("assistant", report, None)])
+    _finish(sid, report)
+    kept = on.get(ref).last_result
+    note = store_mod.clip_note_in(kept)
+    assert len(kept) <= store_mod.RESULT_CHARS and kept.startswith("REPORT: checked a repo.")
+    assert note and kept.endswith(note), kept[-120:]
+    count, _, rest = note.partition(" of ")
+    assert count.removeprefix("…[report clipped: ").replace(",", "") == str(len(kept) - len(note) - 1)
+    assert rest == f"{len(report):,} characters kept; the rest is in {ref}'s chat]"
+    head = kept[: -len(note) - 1]
+    assert report.startswith(head) and report[len(head): len(head) + 1] == " ", "the cut lands on a word"
+
+
+def test_a_report_inside_the_cap_is_kept_whole_and_says_nothing_about_clipping(on, hermes, home):
+    sid = "20261220_work_clip_fits"
+    ref = on.add("workstream", title="Audit", status="running", session_id=sid).ref
+    report = "REPORT: three repos, all clean.\n\nEvidence: 41 tests passed.\n\nOpen: the fourth repo."
+    _turns_db(home, sid, [("user", "Audit.", None), ("assistant", report, None)])
+    _finish(sid, report)
+    assert on.get(ref).last_result == report
+    assert store_mod.clip_note_in(on.get(ref).last_result) == ""
+
+
+def test_reading_a_report_gives_it_as_written_and_says_when_it_is_clipped(on, hermes, home):
+    sid = "20261220_work_read_lines"
+    ref = on.add("workstream", title="Audit", status="running", session_id=sid).ref
+    report = "REPORT: checked.\n\n- one repo\n- two repos\n\nOpen: the third."
+    _turns_db(home, sid, [("user", "Audit.", None), ("assistant", report, None)])
+    _finish(sid, report)
+    read = call("work_read", {"ref": ref})
+    assert read["result"] == report and "result_clipped" not in read
+    long_report = "REPORT: checked.\n\n" + "".join(f"- repo {n}\n" for n in range(900))
+    _turns_db(home, sid, [("user", "Audit again.", None), ("assistant", long_report, None)])
+    _finish(sid, long_report)
+    read = call("work_read", {"ref": ref})
+    assert read["result_clipped"] is True and read["result"].endswith(store_mod.clip_note_in(read["result"]))
+    assert read["result"].startswith("REPORT: checked.\n\n- repo 0\n")
+    assert "report clipped" in read["result_clipped_note"]
+
+
+def test_the_cards_report_says_when_it_is_a_cut_one(on, hermes, home):
+    sid = "20261220_work_card"
+    ref = on.add("workstream", title="Audit", status="running", session_id=sid).ref
+    report = ("REPORT: " + "checked a repo. " * 600).rstrip()
+    _turns_db(home, sid, [("user", "Audit.", None), ("assistant", report, None)])
+    _finish(sid, report)
+    card = work.app_list(home)["work"][0]
+    assert card["ref"] == ref and len(card["result"]) <= work.APP_RESULT_CHARS
+    note = store_mod.clip_note_in(card["result"])
+    assert note and card["result"].endswith(note), card["result"][-120:]
+    assert f"of {len(report):,} characters kept" in note
 
 
 def test_asks_never_go_in_a_circle_or_deeper_than_two_bots(bots, hermes, monkeypatch):
@@ -5083,6 +5142,19 @@ def test_notes_grow_to_the_cap_refuse_an_empty_replace_and_clear(on, hermes):
     assert call("work_note", {"text": "", "how": "replace"})["error"] == "missing"
     assert call("work_note", {"how": "clear"})["notes"] == ""
     assert call("work_note", {"text": "fresh"})["notes"] == "- fresh"
+
+
+def test_a_note_the_plugin_keeps_survives_a_replace_and_is_not_in_the_brief(on, hermes):
+    assert call("work_note", {"text": "[keep:report-shape] Outcome first, then the evidence."})["ok"]
+    assert call("work_note", {"text": "Only this now", "how": "replace"})["error"] == "keep"
+    assert call("work_note", {"how": "clear"})["error"] == "keep"
+    assert call("work_note", {"text": "- [keep:report-shape] Say the outcome first.\n- Eric's projects live in ~/dev",
+                              "how": "replace"})["ok"]
+    assert call("work_note", {"text": "He prefers short answers"})["ok"]
+    start()
+    brief = _brief_text(hermes)
+    assert "Say the outcome first." in brief and "Eric's projects live in ~/dev" in brief
+    assert "[keep:" not in brief
 
 
 def test_unreadable_notes_dont_hold_a_slot(on, hermes, home):

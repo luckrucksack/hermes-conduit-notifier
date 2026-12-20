@@ -150,7 +150,7 @@ KINDS = ("workstream", "ask_out", "ask_in")
 STATUSES = ("starting", "running", "needs_you", "waiting", "ready", "done", "failed", "stopped", "interrupted")
 # "ready" stays active: it waits on the user to look, until it's closed.
 ACTIVE = ("starting", "running", "needs_you", "waiting", "ready")
-RESULT_CHARS = 2000
+RESULT_CHARS = 8000
 TITLE_CHARS = 80
 GOAL_CHARS = 2000
 STEP_SUMMARY_CHARS = 200
@@ -954,7 +954,7 @@ class Store:
         if "status" in fields and fields["status"] not in STATUSES:
             raise ValueError(f"unknown status {fields['status']}")
         if "last_result" in fields:
-            fields["last_result"] = _clip(fields["last_result"], RESULT_CHARS)
+            fields["last_result"] = clip_report(fields["last_result"], RESULT_CHARS, ref)
         if "title" in fields:
             fields["title"] = _clip(fields["title"], TITLE_CHARS)
         values = {key: (json.dumps(value) if key in _JSON_FIELDS else value) for key, value in fields.items()}
@@ -1634,3 +1634,43 @@ def _clip(value: Any, limit: int) -> str:
     text = " ".join(value.split()) if isinstance(value, str) and limit <= TITLE_CHARS else (
         value.strip() if isinstance(value, str) else "")
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+CLIP_NOTE = "…[{what} clipped: {kept:,} of {whole:,} characters kept; the rest is in {ref}'s chat]"
+CLIP_NOTE_IN = re.compile(r"…\[(?:report|message) clipped: [\d,]+ of [\d,]+ characters kept; the rest is in [^\[\]]+\]")
+
+
+def _head_to_word(text: str, room: int) -> str:
+    head = text[: max(room, 0)].rstrip()
+    if text[len(head): len(head) + 1] not in ("", " ") and " " in head:
+        head = head[: head.rfind(" ")].rstrip()
+    return head
+
+
+def clip_text(value: Any, limit: int, what: str = "report", ref: str = "the workstream") -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if len(text) <= limit:
+        return text
+    found = CLIP_NOTE_IN.search(text)
+    whole = len(text)
+    if found:
+        whole = int(found.group(0).split(" of ")[1].split(" characters")[0].replace(",", ""))
+        text = text[: found.start()].rstrip()
+        if len(text) <= limit:
+            return f"{text}\n{found.group(0)}"
+    note = CLIP_NOTE.format(what=what, kept=limit, whole=whole, ref=ref)
+    head = _head_to_word(text, limit - len(note) - 1)
+    note = CLIP_NOTE.format(what=what, kept=len(head), whole=whole, ref=ref)
+    if len(head) + 1 + len(note) > limit:
+        head = _head_to_word(text, limit - len(note) - 1)
+        note = CLIP_NOTE.format(what=what, kept=len(head), whole=whole, ref=ref)
+    return f"{head}\n{note}"
+
+
+def clip_report(value: Any, limit: int = RESULT_CHARS, ref: str = "the workstream") -> str:
+    return clip_text(value, limit, "report", ref)
+
+
+def clip_note_in(text: str) -> str:
+    found = CLIP_NOTE_IN.search(text or "")
+    return found.group(0) if found else ""
