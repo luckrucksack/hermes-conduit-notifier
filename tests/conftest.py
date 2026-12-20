@@ -1,4 +1,4 @@
-"""Shared fixtures: no test leaves Pulse's loop thread running.
+"""Shared fixtures: no test leaves a Pulse thread running.
 
 Test modules stand in for the Hermes modules they need when Hermes isn't
 there (``if "hermes_constants" not in sys.modules: ...``). Inside a real
@@ -15,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import tempfile
 import time
 import urllib.request
@@ -120,6 +121,13 @@ def _guards_come_off_with_the_test():
                 pass
 
 
+# Pulse's own threads, by the names pulse.py gives them: the loop, a report's
+# candidate list, and memory's run.
+_PULSE_THREADS = ("conduit-pulse", "conduit-pulse-report", "conduit-pulse-memory")
+# What a run that outlived its test is given to finish in, once the test has.
+_RUN_ENDS_S = 30.0
+
+
 @pytest.fixture(autouse=True)
 def _pulse_loop_stops_with_the_test():
     yield
@@ -129,9 +137,34 @@ def _pulse_loop_stops_with_the_test():
     # own racing a test's tick can send or settle what the test expected
     # to find in flight.
     for pulse in _plugin_copies(("pulse",)):
-        thread = getattr(pulse, "_thread", None)
-        if thread is not None and getattr(thread, "is_alive", lambda: False)() and callable(getattr(pulse, "stop", None)):
-            pulse.stop(timeout=2.0)
+        stop = getattr(pulse, "stop", None)
+        if callable(stop):
+            try:
+                stop(timeout=2.0)
+            except Exception:  # noqa: BLE001 - a test's own stand-in may be gone already
+                pass
+    # Every thread Pulse holds at module level, not only the loop: a report's
+    # candidate list (pulse._start_report_run) and memory's run
+    # (pulse._maybe_memory) are threads of their own, and the 5s a test joins
+    # one for is no promise — on a loaded machine it is still going when the
+    # test ends, and it then works on through the next test's monkeypatched
+    # home, host and model. The handle is no help, because a test that swaps
+    # it for None (monkeypatch) takes it out of reach, so Pulse's own thread
+    # names are what is waited for; a run that still won't end names the file
+    # that left it going.
+    for thread in threading.enumerate():
+        if thread is threading.current_thread() or thread.name not in _PULSE_THREADS:
+            continue
+        thread.join(_RUN_ENDS_S)
+        assert not thread.is_alive(), f"a Pulse run outlived its test: {thread.name}"
+    # A stop belongs to the test that made it: pulse.stop() sets _stop, and
+    # the memory run a later test starts takes that event
+    # (pulse._maybe_memory), so it would end on arrival.
+    for pulse in _plugin_copies(("pulse",)):
+        event = getattr(pulse, "_stop", None)
+        clear = getattr(event, "clear", None)
+        if callable(clear):
+            clear()
 
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
